@@ -1,7 +1,7 @@
 // Ядро игры: матч по правилам квиддича из фильмов, физика, управление, камера, HUD.
 import * as THREE from 'three';
 import { FIELD, FORMATION, HOOP_RADIUS, ROLES, ROSTERS, SCORING, TEAMS } from './data.js';
-import { buildArena, buildCheckpoint, createRenderer } from './world.js';
+import { buildArena, buildCheckpoint, createRenderer, createTrail } from './world.js';
 import { Athlete, Quaffle, Bludger, Snitch, GRAVITY } from './entities.js';
 import { runAI, homeFor } from './ai.js';
 import { whistle, thud } from './audio.js';
@@ -39,7 +39,8 @@ export class Game {
     this.renderer = createRenderer(container);
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(62, container.clientWidth / container.clientHeight, 0.1, 1500);
-    this.arena = buildArena(this.scene);
+    this.arena = buildArena(this.scene, this.renderer);
+    this.trail = null;
     this.hoops = this.arena.hoops;
 
     this.athletes = [];
@@ -64,6 +65,7 @@ export class Game {
 
     this.buildHud();
     this.bindInput();
+    this.bindMouse();
     this.onResize = () => this.resize();
     window.addEventListener('resize', this.onResize);
 
@@ -71,6 +73,7 @@ export class Game {
     else this.setupTraining();
 
     this.clock = new THREE.Clock();
+    this.trail = createTrail(this.scene, TEAMS[this.controlledTeam].secondary);
     this.frame = this.frame.bind(this);
     requestAnimationFrame(this.frame);
   }
@@ -192,6 +195,7 @@ export class Game {
     this.updateBludgers(dt);
     this.updateSnitch(dt);
     this.updateCheckpoints();
+    this.updateTrail(dt);
 
     // Комментарий
     if (this.mode === 'match' && this.started) {
@@ -232,7 +236,13 @@ export class Game {
     const turn = (k.has('KeyD') || k.has('ArrowRight') ? 1 : 0) - (k.has('KeyA') || k.has('ArrowLeft') ? 1 : 0);
     const vertical = (k.has('Space') ? 1 : 0) - (k.has('ControlLeft') || k.has('ControlRight') || k.has('KeyC') ? 1 : 0);
     const boost = k.has('ShiftLeft') || k.has('ShiftRight');
-    return { throttle, turn, vertical, boost };
+    // Мышь: движение по горизонтали — поворот, по вертикали — подъём/спуск
+    const m = this.mouse;
+    const mouseYaw = m.locked ? m.dx * 0.0045 : 0;
+    const mouseVertical = m.locked ? THREE.MathUtils.clamp(-m.dy * 0.04, -1, 1) : 0;
+    m.dx = 0;
+    m.dy = 0;
+    return { throttle, turn, vertical, boost, mouseYaw, mouseVertical };
   }
 
   // ---------- Квоффл ----------
@@ -566,13 +576,9 @@ export class Game {
       }
       if (this.paused || this.ended) return;
       if (!e.repeat) {
-        const u = this.user;
-        if (e.code === 'KeyE' && u && this.quaffle.owner === u) {
-          const mate = this.userPassTarget(u);
-          if (mate) this.pass(u, mate);
-        }
-        if (e.code === 'KeyF' && u && this.quaffle.owner === u) this.shoot(u);
-        if (e.code === 'KeyR' && u && u.role === 'beater') this.swingBat(u);
+        if (e.code === 'KeyE') this.actPass();
+        if (e.code === 'KeyF') this.actShoot();
+        if (e.code === 'KeyR') this.actBat();
         if (e.code === 'Tab') this.switchUser();
       }
       this.keys.add(e.code);
@@ -582,6 +588,62 @@ export class Game {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onBlur);
+  }
+
+  // Действия игрока (общие для клавиатуры и мыши)
+  actPass() {
+    const u = this.user;
+    if (!u || this.quaffle.owner !== u) return;
+    const mate = this.userPassTarget(u);
+    if (mate) this.pass(u, mate);
+  }
+
+  actShoot() {
+    const u = this.user;
+    if (u && this.quaffle.owner === u) this.shoot(u);
+  }
+
+  actBat() {
+    const u = this.user;
+    if (u && u.role === 'beater') this.swingBat(u);
+  }
+
+  // Мышь: захват курсора кликом, поворот и подъём — движением мыши,
+  // ЛКМ — бросок / удар биты, ПКМ — пас
+  bindMouse() {
+    const canvas = this.renderer.domElement;
+    this.mouse = { dx: 0, dy: 0, locked: false };
+    this.onCanvasClick = () => {
+      if (!this.paused && !this.ended && canvas.requestPointerLock) canvas.requestPointerLock();
+    };
+    this.onLockChange = () => {
+      this.mouse.locked = document.pointerLockElement === canvas;
+      if (!this.mouse.locked) this.mouse.dx = this.mouse.dy = 0;
+    };
+    this.onMouseMove = (e) => {
+      if (!this.mouse.locked || this.paused || this.ended) return;
+      this.mouse.dx += e.movementX;
+      this.mouse.dy += e.movementY;
+    };
+    this.onMouseDown = (e) => {
+      if (!this.mouse.locked || this.paused || this.ended) return;
+      if (e.button === 0) { this.actShoot(); this.actBat(); }
+      if (e.button === 2) this.actPass();
+    };
+    this.onContext = (e) => e.preventDefault();
+    canvas.addEventListener('click', this.onCanvasClick);
+    canvas.addEventListener('mousedown', this.onMouseDown);
+    canvas.addEventListener('contextmenu', this.onContext);
+    document.addEventListener('pointerlockchange', this.onLockChange);
+    document.addEventListener('mousemove', this.onMouseMove);
+  }
+
+  // След за летящим игроком (для управляемого игрока)
+  updateTrail(dt) {
+    const u = this.user;
+    if (!u || !this.trail) return;
+    const speed = u.vel.length() / u.maxSpeed;
+    this.trail.update(dt, u.pos, u.forward(), Math.min(1, speed));
   }
 
   switchUser() {
@@ -643,7 +705,7 @@ export class Game {
       <div class="messages" data-messages></div>
       <div class="snitch-marker" data-snitch hidden>▼ СНИТЧ</div>
       <div class="lesson-panel" data-lesson hidden></div>
-      <div class="hint">WASD — полёт · Пробел/Ctrl — вверх/вниз · Shift — рывок · E пас · F бросок · R бита · Tab смена · Esc пауза</div>
+      <div class="hint">Клик — захват мыши: движение мыши — поворот и подъём/спуск · ЛКМ бросок/бита · ПКМ пас · WASD тоже работает · Esc пауза</div>
     `;
     this.container.appendChild(hud);
     this.hud = {
@@ -733,6 +795,13 @@ export class Game {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onBlur);
+    const canvas = this.renderer.domElement;
+    canvas.removeEventListener('click', this.onCanvasClick);
+    canvas.removeEventListener('mousedown', this.onMouseDown);
+    canvas.removeEventListener('contextmenu', this.onContext);
+    document.removeEventListener('pointerlockchange', this.onLockChange);
+    document.removeEventListener('mousemove', this.onMouseMove);
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
     this.renderer.dispose();
     this.renderer.domElement.remove();
     this.hud.root.remove();

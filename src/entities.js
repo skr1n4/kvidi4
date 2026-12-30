@@ -46,11 +46,12 @@ export class Athlete {
 
   // Управление игроком с клавиатуры
   applyInput(inp, dt) {
-    this.yaw += inp.turn * (1.6 + this.agility * 0.22) * dt;
+    // Клавиатура поворачивает плавно, мышь — напрямую (inp.mouseYaw уже в радианах)
+    this.yaw += inp.turn * (1.6 + this.agility * 0.22) * dt + (inp.mouseYaw || 0);
     const f = this.forward();
     const boost = inp.boost ? 1.6 : 1;
     const desired = f.multiplyScalar(inp.throttle * this.maxSpeed * boost);
-    desired.y = inp.vertical * this.maxSpeed * 0.6;
+    desired.y = THREE.MathUtils.clamp(inp.vertical + (inp.mouseVertical || 0), -1, 1) * this.maxSpeed * 0.6;
     this.vel.lerp(desired, Math.min(1, dt * (1.5 + this.agility * 0.3)));
   }
 
@@ -102,8 +103,11 @@ export class Athlete {
     } else {
       m.rotation.z = 0;
     }
-    // Лёгкое покачивание метлы
+    // Лёгкое покачивание метлы и развевающийся шарф
     m.userData.broom.rotation.z = Math.sin(time * 6 + this.homePos.z) * 0.05;
+    const sc = m.userData.scarf;
+    sc.rotation.z = Math.sin(time * 9 + this.homePos.x) * 0.25 + this.vel.y * -0.02;
+    sc.rotation.y = 0.35 + Math.sin(time * 7) * 0.1;
   }
 }
 

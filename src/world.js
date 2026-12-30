@@ -1,5 +1,6 @@
 // Построение 3D-мира: стадион, трибуны, обручи, модели игроков и мячей.
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { FIELD, HOOP_LAYOUT, HOOP_RADIUS, TEAMS } from './data.js';
 
 const mat = (color, opts = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.7, metalness: 0.05, ...opts });
@@ -11,22 +12,48 @@ export function createRenderer(container) {
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.05;
+  renderer.toneMappingExposure = 1.0;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
   container.appendChild(renderer.domElement);
   return renderer;
 }
 
-export function buildArena(scene) {
-  scene.background = new THREE.Color(0x9fd3f2);
-  scene.fog = new THREE.Fog(0x9fd3f2, 260, 620);
+export function buildArena(scene, renderer) {
+  scene.fog = new THREE.Fog(0xbfe3f7, 260, 700);
+
+  // Небо: градиентный купол
+  const sky = new THREE.Mesh(
+    new THREE.SphereGeometry(950, 32, 16),
+    new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: {
+        top: { value: new THREE.Color(0x2c6fcf) },
+        horizon: { value: new THREE.Color(0xcfeaff) },
+        bottom: { value: new THREE.Color(0xa9c99a) },
+      },
+      vertexShader: 'varying vec3 vPos; void main(){ vPos = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+      fragmentShader: 'uniform vec3 top; uniform vec3 horizon; uniform vec3 bottom; varying vec3 vPos; void main(){ float h = vPos.y; vec3 c = h > 0.0 ? mix(horizon, top, pow(h, 0.6)) : mix(horizon, bottom, min(1.0, -h * 4.0)); gl_FragColor = vec4(c, 1.0); }',
+    }),
+  );
+  scene.add(sky);
+
+  // Отражения окружения (PBR-материалы выглядят объёмнее)
+  if (renderer) {
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    scene.environmentIntensity = 0.45;
+  }
 
   // Освещение: солнце + небо
-  const hemi = new THREE.HemisphereLight(0xdff3ff, 0x3d6b2a, 0.9);
+  const hemi = new THREE.HemisphereLight(0xdff3ff, 0x3d6b2a, 0.6);
   scene.add(hemi);
-  const sun = new THREE.DirectionalLight(0xfff1d0, 1.6);
+  const sun = new THREE.DirectionalLight(0xfff1d0, 2.0);
   sun.position.set(90, 160, 60);
   sun.castShadow = true;
-  sun.shadow.mapSize.set(2048, 2048);
+  sun.shadow.mapSize.set(4096, 4096);
+  sun.shadow.bias = -0.0005;
+  sun.shadow.normalBias = 0.5;
   Object.assign(sun.shadow.camera, { left: -200, right: 200, top: 150, bottom: -150, near: 10, far: 450 });
   scene.add(sun);
 
@@ -45,8 +72,15 @@ export function buildArena(scene) {
     ctx.fillStyle = i % 2 ? '#3f7f2c' : '#4a9234';
     ctx.fillRect((i * 512) / 16, 0, 512 / 16, 256);
   }
+  // Шум травы: мелкие травинки разного оттенка
+  for (let i = 0; i < 9000; i++) {
+    const g = 90 + Math.floor(Math.random() * 70);
+    ctx.fillStyle = `rgba(${40 + Math.random() * 30 | 0},${g},${30 + Math.random() * 20 | 0},0.5)`;
+    ctx.fillRect(Math.random() * 512, Math.random() * 256, 1 + Math.random() * 2, 2 + Math.random() * 3);
+  }
   const pitchTex = new THREE.CanvasTexture(pitchCanvas);
   pitchTex.colorSpace = THREE.SRGBColorSpace;
+  pitchTex.anisotropy = 8;
   const pitch = new THREE.Mesh(pitchGeo, new THREE.MeshStandardMaterial({ map: pitchTex, roughness: 0.9 }));
   pitch.rotation.x = -Math.PI / 2;
   pitch.position.y = 0.02;
@@ -187,67 +221,159 @@ export function buildArena(scene) {
   return { hoops };
 }
 
+// Линия (ручка, рука) между двумя точками
+function limb(p1, p2, radius, material) {
+  const dir = new THREE.Vector3().subVectors(p2, p1);
+  const len = dir.length();
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius * 0.85, len, 8), material);
+  m.position.copy(p1).addScaledVector(dir, 0.5);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+  m.castShadow = true;
+  return m;
+}
+
 // Модель игрока на метле (локальная ось +X — направление полёта)
 export function buildPlayerMesh(data, teamId) {
   const team = TEAMS[teamId];
   const g = new THREE.Group();
-  const robe = mat(team.primary);
-  const trim = mat(team.secondary, { metalness: 0.4 });
+  const robe = mat(team.primary, { roughness: 0.85 });
+  const trim = mat(team.secondary, { metalness: 0.5, roughness: 0.35 });
+  const skin = mat(team.skin, { roughness: 0.6 });
+  const hairM = mat(data.hair, { roughness: 0.55 });
+  const wood = mat(0x7a4f2a, { roughness: 0.8 });
+  const straw = mat(0xcaa86a, { roughness: 1 });
+  const eye = mat(0x1a1a1a, { roughness: 0.3 });
 
-  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.55, 1.3, 12), robe);
-  body.castShadow = true;
-  body.position.y = 0.4;
-  g.add(body);
+  // Мантия: токарное тело с расширяющимся подолом
+  const robeProfile = [
+    new THREE.Vector2(0.0, 1.5), new THREE.Vector2(0.26, 1.5), new THREE.Vector2(0.33, 1.15),
+    new THREE.Vector2(0.36, 0.75), new THREE.Vector2(0.46, 0.2), new THREE.Vector2(0.56, -0.3),
+    new THREE.Vector2(0.0, -0.3),
+  ];
+  const torso = new THREE.Mesh(new THREE.LatheGeometry(robeProfile, 24), robe);
+  torso.castShadow = true;
+  g.add(torso);
 
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.3, 14, 12), mat(team.skin));
-  head.position.y = 1.4;
-  head.castShadow = true;
-  g.add(head);
-
-  const hair = new THREE.Mesh(new THREE.SphereGeometry(0.33, 14, 10, 0, Math.PI * 2, 0, Math.PI / 1.8), mat(data.hair));
-  hair.position.y = 1.45;
-  g.add(hair);
-
-  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.05, 6, 16), trim);
+  // Пояс и воротник
+  const belt = new THREE.Mesh(new THREE.TorusGeometry(0.4, 0.035, 8, 28), trim);
+  belt.rotation.x = Math.PI / 2;
+  belt.position.y = 0.72;
+  g.add(belt);
+  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.27, 0.05, 8, 20), trim);
   collar.rotation.x = Math.PI / 2;
-  collar.position.y = 1.0;
+  collar.position.y = 1.5;
   g.add(collar);
 
-  // Руки, вытянутые к метле
+  // Голова: лицо с глазами (смотрят в сторону полёта, +X)
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.27, 20, 16), skin);
+  head.position.set(0.02, 1.78, 0);
+  head.castShadow = true;
+  g.add(head);
   for (const s of [-1, 1]) {
-    const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 1.0, 6), robe);
-    arm.position.set(0.25, 0.7, s * 0.45);
-    arm.rotation.x = s * 0.5;
-    arm.rotation.z = -0.9;
-    arm.castShadow = true;
-    g.add(arm);
+    const e = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), eye);
+    e.position.set(0.22, 1.82, s * 0.09);
+    g.add(e);
+  }
+  // Волосы: купол и пряди сзади
+  const hairTop = new THREE.Mesh(new THREE.SphereGeometry(0.29, 20, 14, 0, Math.PI * 2, 0, Math.PI / 1.75), hairM);
+  hairTop.position.set(0.0, 1.84, 0);
+  hairTop.rotation.x = -0.15;
+  g.add(hairTop);
+  const hairBack = new THREE.Mesh(new THREE.SphereGeometry(0.22, 14, 10), hairM);
+  hairBack.scale.set(1.1, 1.0, 1.1);
+  hairBack.position.set(-0.12, 1.7, 0);
+  g.add(hairBack);
+
+  // Руки от плеч к рукояти метлы
+  const shoulderMat = robe;
+  for (const s of [-1, 1]) {
+    const shoulder = new THREE.Vector3(0.05, 1.3, s * 0.36);
+    const hand = new THREE.Vector3(0.62, -0.45, s * 0.12);
+    g.add(limb(shoulder, hand, 0.075, shoulderMat));
+    const h = new THREE.Mesh(new THREE.SphereGeometry(0.08, 10, 8), skin);
+    h.position.copy(hand);
+    g.add(h);
   }
 
-  // Метла: древко вдоль +X, пучок веток сзади
-  const broomGroup = new THREE.Group();
-  const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 3.2, 6), mat(0x6b4423));
+  // Метла: рукоять, вязка и пучок прутьев сзади
+  const broom = new THREE.Group();
+  const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 3.6, 8), wood);
   handle.rotation.z = Math.PI / 2;
-  broomGroup.add(handle);
-  const bristles = new THREE.Mesh(new THREE.ConeGeometry(0.35, 1.1, 8), mat(0xc9a86a));
-  bristles.rotation.z = -Math.PI / 2;
-  bristles.position.x = -1.9;
-  broomGroup.add(bristles);
-  broomGroup.position.set(-0.1, -0.2, 0);
-  broomGroup.rotation.x = 0;
-  g.add(broomGroup);
+  handle.position.x = -0.4;
+  handle.castShadow = true;
+  broom.add(handle);
+  const binding = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.035, 8, 16), trim);
+  binding.rotation.y = Math.PI / 2;
+  binding.position.x = -2.1;
+  broom.add(binding);
+  const bristles = new THREE.Group();
+  for (let i = 0; i < 9; i++) {
+    const a = (i / 9) * Math.PI * 2;
+    const twig = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.015, 1.5, 5), straw);
+    twig.rotation.z = Math.PI / 2;
+    twig.rotation.y = 0;
+    twig.position.set(-2.95, Math.sin(a) * 0.14, Math.cos(a) * 0.14);
+    twig.rotation.x = Math.atan2(Math.cos(a) * 0.14, 0.5) * 0.9;
+    bristles.add(twig);
+  }
+  broom.add(bristles);
+  broom.position.set(0, -0.5, 0);
+  g.add(broom);
 
-  // Шарф команды
-  const scarf = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.25, 0.9), trim);
-  scarf.position.set(-0.45, 0.8, 0);
+  // Шарф команды, развевается на ветру
+  const scarf = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.08, 0.2), trim);
+  scarf.geometry.translate(-0.65, 0, 0);
+  scarf.position.set(-0.1, 1.45, 0);
   g.add(scarf);
 
-  g.userData.broom = broomGroup;
+  g.userData.broom = broom;
   g.userData.head = head;
+  g.userData.scarf = scarf;
   return g;
 }
 
+// След из искр позади летящего игрока
+export function createTrail(scene, color) {
+  const N = 220;
+  const geo = new THREE.BufferGeometry();
+  const pos = new Float32Array(N * 3);
+  const life = new Float32Array(N);
+  const vel = new Float32Array(N * 3);
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const mat2 = new THREE.PointsMaterial({ color, size: 0.22, transparent: true, opacity: 0.8, depthWrite: false, blending: THREE.AdditiveBlending });
+  const points = new THREE.Points(geo, mat2);
+  points.frustumCulled = false;
+  scene.add(points);
+  let idx = 0;
+  return {
+    update(dt, origin, dir, speedFactor) {
+      // Испускаем новые частицы пропорционально скорости
+      const emit = Math.floor(speedFactor * 260 * dt) + (speedFactor > 0.2 ? 1 : 0);
+      for (let i = 0; i < emit; i++) {
+        const k = idx; idx = (idx + 1) % N;
+        pos[k * 3] = origin.x - dir.x * 2.8 + (Math.random() - 0.5) * 0.6;
+        pos[k * 3 + 1] = origin.y + (Math.random() - 0.5) * 0.6;
+        pos[k * 3 + 2] = origin.z - dir.z * 2.8 + (Math.random() - 0.5) * 0.6;
+        vel[k * 3] = (Math.random() - 0.5) * 0.4;
+        vel[k * 3 + 1] = Math.random() * 0.3;
+        vel[k * 3 + 2] = (Math.random() - 0.5) * 0.4;
+        life[k] = 0.5 + Math.random() * 0.4;
+      }
+      for (let k = 0; k < N; k++) {
+        if (life[k] <= 0) { pos[k * 3 + 1] = -999; continue; }
+        life[k] -= dt;
+        pos[k * 3] += vel[k * 3] * dt;
+        pos[k * 3 + 1] += vel[k * 3 + 1] * dt;
+        pos[k * 3 + 2] += vel[k * 3 + 2] * dt;
+      }
+      geo.attributes.position.needsUpdate = true;
+      mat2.opacity = 0.4 + 0.4 * speedFactor;
+    },
+  };
+}
+
 export function buildQuaffle() {
-  const m = new THREE.Mesh(new THREE.SphereGeometry(0.7, 16, 12), new THREE.MeshStandardMaterial({ color: 0xb3261e, roughness: 0.35, metalness: 0.1 }));
+  const m = new THREE.Mesh(new THREE.SphereGeometry(0.7, 24, 16), new THREE.MeshStandardMaterial({ color: 0xb3261e, roughness: 0.25, metalness: 0.1, emissive: 0x400000, emissiveIntensity: 0.4 }));
   m.castShadow = true;
   return m;
 }
